@@ -1,0 +1,3 @@
+DROP POLICY IF EXISTS "student views own trainers profiles" ON public.profiles;
+DROP POLICY IF EXISTS "student views own links" ON public.trainer_students;
+DROP POLICY IF EXISTS "student deletes own link" ON public.trainer_students;

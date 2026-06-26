@@ -1,0 +1,32 @@
+CREATE OR REPLACE FUNCTION public.link_student_by_email(_email text)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  uid uuid;
+  current_trainer uuid;
+BEGIN
+  IF NOT public.has_role(auth.uid(), 'treinador') THEN
+    RAISE EXCEPTION 'Apenas treinadores podem vincular alunos';
+  END IF;
+
+  SELECT p.id, p.trainer_id INTO uid, current_trainer
+  FROM public.profiles p
+  JOIN public.user_roles r ON r.user_id = p.id AND r.role = 'aluno'
+  WHERE lower(p.email) = lower(_email)
+  LIMIT 1;
+
+  IF uid IS NULL THEN
+    RAISE EXCEPTION 'Aluno não encontrado com esse email';
+  END IF;
+
+  IF current_trainer IS NOT NULL AND current_trainer <> auth.uid() THEN
+    RAISE EXCEPTION 'Este aluno já está vinculado a outro treinador';
+  END IF;
+
+  UPDATE public.profiles SET trainer_id = auth.uid() WHERE id = uid;
+  RETURN uid;
+END;
+$$;

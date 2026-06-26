@@ -1,0 +1,576 @@
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/lib/auth-context";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { EXERCISE_CATALOG, MUSCLE_GROUPS, getExecutionType, type ExecutionType } from "@/lib/exercise-catalog";
+import { useState, useEffect, useMemo } from "react";
+import { Loader2, Plus, Trash2, ArrowLeft, Pencil, Folder, FolderOpen, ChevronDown, Search } from "lucide-react";
+import { toast } from "sonner";
+import { format } from "date-fns";
+
+const WORKOUT_CATEGORIES = [
+  "Superiores",
+  "Inferiores",
+  "Pernas",
+  "Costas",
+  "Peito",
+  "Ombro",
+  "Braços",
+  "Abdômen",
+  "Cardio",
+  "Funcional",
+  "Mobilidade",
+] as const;
+
+export const Route = createFileRoute("/treinador/aluno/$id")({ component: Page });
+
+function Page() {
+  const { id } = Route.useParams();
+  const { user } = useAuth();
+  const qc = useQueryClient();
+
+  const { data: profile, isLoading: pl } = useQuery({
+    queryKey: ["student-profile", id],
+    queryFn: async () => (await supabase.from("profiles").select("*").eq("id", id).maybeSingle()).data,
+  });
+
+  const { data: workouts, isLoading: wl } = useQuery({
+    queryKey: ["student-workouts", id],
+    queryFn: async () => (await supabase.from("workouts").select("*, exercises(*)").eq("student_id", id).order("created_at", { ascending: false })).data ?? [],
+  });
+
+  // Realtime: sincroniza edições entre treinadores vinculados ao mesmo aluno
+  useEffect(() => {
+    const channel = supabase
+      .channel(`student-${id}-sync`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "workouts", filter: `student_id=eq.${id}` }, () => {
+        qc.invalidateQueries({ queryKey: ["student-workouts", id] });
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "exercises" }, () => {
+        qc.invalidateQueries({ queryKey: ["student-workouts", id] });
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [id, qc]);
+
+  const { data: evolution } = useQuery({
+    queryKey: ["student-evolution", id],
+    queryFn: async () => (await supabase.from("evolution").select("*").eq("student_id", id).order("recorded_at", { ascending: false })).data ?? [],
+  });
+
+  const unlink = useMutation({
+    mutationFn: async () => {
+      const { error } = await supabase.rpc("unlink_student", { _student: id });
+      if (error) throw error;
+    },
+    onSuccess: () => { toast.success("Aluno desvinculado"); window.history.back(); },
+    onError: (e: any) => toast.error(e.message),
+  });
+
+  if (pl) return <Loader2 className="h-6 w-6 animate-spin text-primary" />;
+  if (!profile) return <p>Aluno não encontrado.</p>;
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      <Link to="/treinador/alunos" className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+        <ArrowLeft className="h-4 w-4" /> Voltar
+      </Link>
+      <div className="flex items-start justify-between flex-wrap gap-4">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">{profile.full_name || profile.email}</h1>
+          <p className="text-muted-foreground">{profile.email}</p>
+        </div>
+        <Button variant="outline" onClick={() => { if (confirm("Desvincular este aluno?")) unlink.mutate(); }}>
+          Desvincular
+        </Button>
+      </div>
+
+      <Tabs defaultValue="treinos">
+        <TabsList>
+          <TabsTrigger value="treinos">Treinos</TabsTrigger>
+          <TabsTrigger value="evolucao">Evolução</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="treinos" className="space-y-4 mt-4">
+          <NewWorkoutButton studentId={id} trainerId={user!.id} onCreated={() => qc.invalidateQueries({ queryKey: ["student-workouts", id] })} />
+          {wl && <Loader2 className="h-6 w-6 animate-spin text-primary" />}
+          {!wl && (
+            <WorkoutsBrowser
+              workouts={workouts ?? []}
+              onChange={() => qc.invalidateQueries({ queryKey: ["student-workouts", id] })}
+            />
+          )}
+        </TabsContent>
+
+        <TabsContent value="evolucao" className="space-y-4 mt-4">
+          <NewEvolutionButton studentId={id} trainerId={user!.id} onCreated={() => qc.invalidateQueries({ queryKey: ["student-evolution", id] })} />
+          {evolution?.length === 0 && <p className="text-muted-foreground">Sem registros.</p>}
+          <div className="grid md:grid-cols-2 gap-3">
+            {evolution?.map((e: any) => (
+              <Card key={e.id}>
+                <CardHeader className="pb-2"><CardTitle className="text-base">{format(new Date(e.recorded_at), "dd/MM/yyyy")}</CardTitle></CardHeader>
+                <CardContent className="text-sm grid grid-cols-2 gap-1">
+                  {e.weight_kg != null && <div>Peso: <b>{e.weight_kg} kg</b></div>}
+                  {e.body_fat_percent != null && <div>%G: <b>{e.body_fat_percent}%</b></div>}
+                  {e.chest_cm != null && <div>Peito: <b>{e.chest_cm}</b></div>}
+                  {e.waist_cm != null && <div>Cintura: <b>{e.waist_cm}</b></div>}
+                  {e.hip_cm != null && <div>Quadril: <b>{e.hip_cm}</b></div>}
+                  {e.arm_cm != null && <div>Braço: <b>{e.arm_cm}</b></div>}
+                  {e.thigh_cm != null && <div>Coxa: <b>{e.thigh_cm}</b></div>}
+                  {e.notes && <div className="col-span-2 text-muted-foreground mt-1">{e.notes}</div>}
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
+
+function NewWorkoutButton({ studentId, trainerId, onCreated }: { studentId: string; trainerId: string; onCreated: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [step, setStep] = useState<1 | 2>(1);
+  const [form, setForm] = useState({ category: "", title: "", description: "", notes: "" });
+  const mut = useMutation({
+    mutationFn: async () => {
+      const { error } = await supabase.from("workouts").insert({
+        student_id: studentId,
+        trainer_id: trainerId,
+        category: form.category || null,
+        title: form.title,
+        description: form.description || null,
+        notes: form.notes || null,
+      } as any);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      toast.success("Ficha criada");
+      setOpen(false);
+      setStep(1);
+      setForm({ category: "", title: "", description: "", notes: "" });
+      onCreated();
+    },
+    onError: (e: any) => toast.error(e.message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) { setStep(1); setForm({ category: "", title: "", description: "", notes: "" }); } }}>
+      <DialogTrigger asChild><Button size="lg" className="shadow-sm"><Plus className="h-4 w-4 mr-2" /> Criar nova ficha</Button></DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{step === 1 ? "Escolha a categoria" : "Detalhes da ficha"}</DialogTitle>
+        </DialogHeader>
+        {step === 1 ? (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">Selecione o grupo muscular dessa ficha.</p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {WORKOUT_CATEGORIES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => { setForm({ ...form, category: c }); setStep(2); }}
+                  className="flex items-center gap-2 p-3 rounded-lg border border-border bg-card hover:border-primary/50 hover:bg-accent/40 transition-colors text-left"
+                >
+                  <Folder className="h-4 w-4 text-primary shrink-0" />
+                  <span className="text-sm font-medium truncate">{c}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={(e) => { e.preventDefault(); mut.mutate(); }} className="space-y-3">
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Folder className="h-4 w-4 text-primary" />
+              <span>{form.category}</span>
+              <button type="button" onClick={() => setStep(1)} className="ml-auto text-xs underline hover:text-foreground">Trocar</button>
+            </div>
+            <div className="space-y-2"><Label>Nome da ficha</Label><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="Ex: Treino A, Hipertrofia Superior" required autoFocus /></div>
+            <div className="space-y-2"><Label>Descrição (opcional)</Label><Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
+            <div className="space-y-2"><Label>Observações (opcional)</Label><Textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={3} /></div>
+            <DialogFooter><Button type="submit" disabled={mut.isPending || !form.title.trim()}>{mut.isPending && <Loader2 className="h-4 w-4 animate-spin mr-2" />}Criar ficha</Button></DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function WorkoutsBrowser({ workouts, onChange }: { workouts: any[]; onChange: () => void }) {
+  const [search, setSearch] = useState("");
+
+  const grouped = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = q
+      ? workouts.filter((w) =>
+          (w.title || "").toLowerCase().includes(q) ||
+          (w.category || "").toLowerCase().includes(q),
+        )
+      : workouts;
+    const map = new Map<string, any[]>();
+    for (const w of filtered) {
+      const cat = w.category || "Sem categoria";
+      if (!map.has(cat)) map.set(cat, []);
+      map.get(cat)!.push(w);
+    }
+    const order = [...WORKOUT_CATEGORIES, "Sem categoria"];
+    return order
+      .filter((c) => map.has(c))
+      .map((c) => [c, map.get(c)!.sort((a, b) => (a.title || "").localeCompare(b.title || "", "pt-BR"))] as const);
+  }, [workouts, search]);
+
+  if (workouts.length === 0) {
+    return (
+      <div className="border border-dashed border-border rounded-lg p-8 text-center">
+        <Folder className="h-10 w-10 text-muted-foreground/50 mx-auto mb-2" />
+        <p className="text-sm text-muted-foreground">Nenhuma ficha criada ainda.</p>
+        <p className="text-xs text-muted-foreground mt-1">Clique em "Criar nova ficha" para começar.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="relative">
+        <Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Pesquisar ficha ou categoria..."
+          className="pl-9"
+        />
+      </div>
+
+      {grouped.length === 0 && (
+        <p className="text-sm text-muted-foreground text-center py-6">Nenhum resultado encontrado.</p>
+      )}
+
+      {grouped.map(([cat, items]) => (
+        <section key={cat} className="space-y-2">
+          <div className="flex items-center gap-2 px-1">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{cat}</h3>
+            <div className="flex-1 h-px bg-border" />
+            <span className="text-xs text-muted-foreground">{items.length}</span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {items.map((w: any) => (
+              <WorkoutFolder key={w.id} workout={w} onChange={onChange} />
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function WorkoutFolder({ workout, onChange }: { workout: any; onChange: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState({ title: workout.title, description: workout.description ?? "", notes: workout.notes ?? "", is_active: workout.is_active });
+
+  const save = useMutation({
+    mutationFn: async () => {
+      const { error } = await supabase.from("workouts").update(form).eq("id", workout.id);
+      if (error) throw error;
+    },
+    onSuccess: () => { toast.success("Salvo"); setEditing(false); onChange(); },
+    onError: (e: any) => toast.error(e.message),
+  });
+
+  const del = useMutation({
+    mutationFn: async () => {
+      const { error } = await supabase.from("workouts").delete().eq("id", workout.id);
+      if (error) throw error;
+    },
+    onSuccess: () => { toast.success("Ficha excluída"); onChange(); },
+    onError: (e: any) => toast.error(e.message),
+  });
+
+  const exCount = workout.exercises?.length ?? 0;
+
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} asChild>
+      <Card className="overflow-hidden transition-all hover:border-primary/40 hover:shadow-sm data-[state=open]:border-primary/50 data-[state=open]:shadow-md">
+        <CollapsibleTrigger asChild>
+          <button type="button" className="w-full text-left">
+            <div className="flex items-center gap-3 p-4">
+              <div className={`shrink-0 h-10 w-10 rounded-lg flex items-center justify-center transition-colors ${open ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground"}`}>
+                {open ? <FolderOpen className="h-5 w-5" /> : <Folder className="h-5 w-5" />}
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="font-semibold truncate">{workout.title}</div>
+                <div className="text-xs text-muted-foreground">
+                  {exCount} {exCount === 1 ? "exercício" : "exercícios"}
+                  {!workout.is_active && " · inativo"}
+                </div>
+              </div>
+              <ChevronDown className={`h-4 w-4 text-muted-foreground transition-transform shrink-0 ${open ? "rotate-180" : ""}`} />
+            </div>
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="overflow-hidden data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2">
+          <div className="px-4 pb-4 space-y-3 border-t border-border pt-3">
+            <div className="flex items-center justify-end gap-1">
+              <Button size="sm" variant="ghost" onClick={() => setEditing((v) => !v)}><Pencil className="h-4 w-4 mr-1" />Editar</Button>
+              <Button size="sm" variant="ghost" onClick={() => { if (confirm("Excluir ficha?")) del.mutate(); }}>
+                <Trash2 className="h-4 w-4 text-destructive" />
+              </Button>
+            </div>
+            {editing && (
+              <div className="space-y-3 p-3 rounded-md bg-muted/40 border border-border">
+                <div className="space-y-2"><Label>Nome</Label><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} /></div>
+                <div className="space-y-2"><Label>Descrição</Label><Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
+                <div className="space-y-2"><Label>Observações</Label><Textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={3} /></div>
+                <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending}>Salvar</Button>
+              </div>
+            )}
+            {!editing && workout.notes && <p className="text-sm text-muted-foreground">{workout.notes}</p>}
+
+            <div className="space-y-2">
+              <div className="text-xs uppercase tracking-wide text-muted-foreground">Exercícios</div>
+              {(workout.exercises ?? []).sort((a: any, b: any) => a.order_index - b.order_index).map((ex: any) => (
+                <ExerciseRow key={ex.id} exercise={ex} onChange={onChange} />
+              ))}
+              <NewExercise workoutId={workout.id} count={exCount} onCreated={onChange} />
+            </div>
+          </div>
+        </CollapsibleContent>
+      </Card>
+    </Collapsible>
+  );
+}
+
+function ExerciseRow({ exercise, onChange }: { exercise: any; onChange: () => void }) {
+  const del = useMutation({
+    mutationFn: async () => {
+      const { error } = await supabase.from("exercises").delete().eq("id", exercise.id);
+      if (error) throw error;
+    },
+    onSuccess: () => { onChange(); toast.success("Excluído"); },
+    onError: (e: any) => toast.error(e.message),
+  });
+  return (
+    <div className="flex items-center justify-between gap-2 p-2 rounded-md bg-muted/40 border border-border">
+      <div className="flex-1 min-w-0">
+        <div className="font-medium truncate">{exercise.name}</div>
+        <div className="text-xs text-muted-foreground">
+          {exercise.sets}× {exercise.reps} · {exercise.rest_seconds}s descanso
+        </div>
+        {(exercise.muscle_group || exercise.equipment) && (
+          <div className="text-xs text-muted-foreground">
+            {[exercise.muscle_group, exercise.category, exercise.equipment].filter(Boolean).join(" · ")}
+          </div>
+        )}
+        {exercise.notes && <div className="text-xs text-muted-foreground italic">{exercise.notes}</div>}
+      </div>
+      <Button size="sm" variant="ghost" onClick={() => del.mutate()}>
+        <Trash2 className="h-4 w-4 text-destructive" />
+      </Button>
+    </div>
+  );
+}
+
+function NewExercise({ workoutId, count, onCreated }: { workoutId: string; count: number; onCreated: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [muscle, setMuscle] = useState<string>("");
+  const [name, setName] = useState<string>("");
+  const [equipment, setEquipment] = useState<string>("");
+  // repeticao
+  const [reps, setReps] = useState({ sets: 3, reps: "12", carga: "", rest_seconds: 60, notes: "" });
+  // tempo
+  const [tempo, setTempo] = useState({ rounds: 3, duracao: 30, rest_seconds: 30, cronometro: true, notes: "" });
+  // misto: which mode the trainer chose
+  const [mistoMode, setMistoMode] = useState<"repeticao" | "tempo">("repeticao");
+
+  const exercises = muscle ? (EXERCISE_CATALOG[muscle] ?? []) : [];
+  const equipments = exercises.find((e) => e.name === name)?.equipment ?? [];
+  const baseType: ExecutionType = name ? getExecutionType(muscle, name) : "repeticao";
+  const activeType: "repeticao" | "tempo" = baseType === "misto" ? mistoMode : baseType;
+
+  const reset = () => {
+    setMuscle(""); setName(""); setEquipment("");
+    setReps({ sets: 3, reps: "12", carga: "", rest_seconds: 60, notes: "" });
+    setTempo({ rounds: 3, duracao: 30, rest_seconds: 30, cronometro: true, notes: "" });
+    setMistoMode("repeticao");
+  };
+
+  const mut = useMutation({
+    mutationFn: async () => {
+      if (!name) throw new Error("Selecione um exercício");
+      let payload: { sets: number; reps: string; rest_seconds: number; notes: string | null };
+      if (activeType === "tempo") {
+        const noteParts = [
+          `Tempo: ${tempo.duracao}s`,
+          `${tempo.rounds} rounds`,
+          tempo.cronometro ? "cronômetro" : null,
+          tempo.notes || null,
+        ].filter(Boolean);
+        payload = {
+          sets: tempo.rounds,
+          reps: `${tempo.duracao}s`,
+          rest_seconds: tempo.rest_seconds,
+          notes: noteParts.join(" · ") || null,
+        };
+      } else {
+        const noteParts = [reps.carga ? `Carga: ${reps.carga}` : null, reps.notes || null].filter(Boolean);
+        payload = {
+          sets: reps.sets,
+          reps: reps.reps,
+          rest_seconds: reps.rest_seconds,
+          notes: noteParts.join(" · ") || null,
+        };
+      }
+      const { error } = await supabase.from("exercises").insert({
+        workout_id: workoutId,
+        name,
+        muscle_group: muscle || null,
+        category: baseType,
+        equipment: equipment || null,
+        ...payload,
+        order_index: count,
+      } as any);
+      if (error) throw error;
+    },
+    onSuccess: () => { toast.success("Exercício adicionado"); setOpen(false); reset(); onCreated(); },
+    onError: (e: any) => toast.error(e.message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) reset(); }}>
+      <DialogTrigger asChild><Button size="sm" variant="outline"><Plus className="h-4 w-4 mr-2" />Exercício</Button></DialogTrigger>
+      <DialogContent className="max-h-[90vh] overflow-y-auto">
+        <DialogHeader><DialogTitle>Novo exercício</DialogTitle></DialogHeader>
+        <form onSubmit={(e) => { e.preventDefault(); mut.mutate(); }} className="space-y-3">
+          <div className="space-y-2">
+            <Label>Grupo muscular</Label>
+            <Select value={muscle} onValueChange={(v) => { setMuscle(v); setName(""); setEquipment(""); }}>
+              <SelectTrigger><SelectValue placeholder="Selecione" /></SelectTrigger>
+              <SelectContent>
+                {MUSCLE_GROUPS.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          {muscle && (
+            <div className="space-y-2">
+              <Label>Exercício</Label>
+              <Select value={name} onValueChange={(v) => { setName(v); setEquipment(""); }}>
+                <SelectTrigger><SelectValue placeholder="Selecione" /></SelectTrigger>
+                <SelectContent>
+                  {exercises.map((ex) => <SelectItem key={ex.name} value={ex.name}>{ex.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {name && equipments.length > 0 && (
+            <div className="space-y-2">
+              <Label>Equipamento</Label>
+              <Select value={equipment} onValueChange={setEquipment}>
+                <SelectTrigger><SelectValue placeholder="Selecione" /></SelectTrigger>
+                <SelectContent>
+                  {equipments.map((eq) => <SelectItem key={eq} value={eq}>{eq}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          {name && (
+            <>
+              {baseType === "misto" && (
+                <div className="space-y-2">
+                  <Label>Modo de execução</Label>
+                  <Select value={mistoMode} onValueChange={(v) => setMistoMode(v as "repeticao" | "tempo")}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="repeticao">Repetições</SelectItem>
+                      <SelectItem value="tempo">Tempo</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              {activeType === "repeticao" ? (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-2"><Label>Séries</Label><Input type="number" min={1} value={reps.sets} onChange={(e) => setReps({ ...reps, sets: +e.target.value })} /></div>
+                    <div className="space-y-2"><Label>Repetições</Label><Input value={reps.reps} onChange={(e) => setReps({ ...reps, reps: e.target.value })} /></div>
+                    <div className="space-y-2"><Label>Descanso (s)</Label><Input type="number" min={0} value={reps.rest_seconds} onChange={(e) => setReps({ ...reps, rest_seconds: +e.target.value })} /></div>
+                  </div>
+                  <div className="space-y-2"><Label>Carga</Label><Input placeholder="ex: 20kg" value={reps.carga} onChange={(e) => setReps({ ...reps, carga: e.target.value })} /></div>
+                  <div className="space-y-2"><Label>Observações</Label><Textarea value={reps.notes} onChange={(e) => setReps({ ...reps, notes: e.target.value })} rows={2} /></div>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-2"><Label>Duração (s)</Label><Input type="number" min={1} value={tempo.duracao} onChange={(e) => setTempo({ ...tempo, duracao: +e.target.value })} /></div>
+                    <div className="space-y-2"><Label>Rounds</Label><Input type="number" min={1} value={tempo.rounds} onChange={(e) => setTempo({ ...tempo, rounds: +e.target.value })} /></div>
+                    <div className="space-y-2"><Label>Descanso (s)</Label><Input type="number" min={0} value={tempo.rest_seconds} onChange={(e) => setTempo({ ...tempo, rest_seconds: +e.target.value })} /></div>
+                  </div>
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={tempo.cronometro} onChange={(e) => setTempo({ ...tempo, cronometro: e.target.checked })} />
+                    Usar cronômetro
+                  </label>
+                  <div className="space-y-2"><Label>Observações</Label><Textarea value={tempo.notes} onChange={(e) => setTempo({ ...tempo, notes: e.target.value })} rows={2} /></div>
+                </>
+              )}
+            </>
+          )}
+          <DialogFooter><Button type="submit" disabled={mut.isPending || !name}>{mut.isPending && <Loader2 className="h-4 w-4 animate-spin mr-2" />}Adicionar</Button></DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function NewEvolutionButton({ studentId, trainerId, onCreated }: { studentId: string; trainerId: string; onCreated: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState<any>({
+    weight_kg: "", body_fat_percent: "", chest_cm: "", waist_cm: "", hip_cm: "", arm_cm: "", thigh_cm: "", notes: "",
+    recorded_at: new Date().toISOString().slice(0, 10),
+  });
+  const num = (v: string) => v === "" ? null : Number(v);
+  const mut = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        student_id: studentId, recorded_by: trainerId,
+        weight_kg: num(form.weight_kg), body_fat_percent: num(form.body_fat_percent),
+        chest_cm: num(form.chest_cm), waist_cm: num(form.waist_cm), hip_cm: num(form.hip_cm),
+        arm_cm: num(form.arm_cm), thigh_cm: num(form.thigh_cm),
+        notes: form.notes || null, recorded_at: form.recorded_at,
+      };
+      const { error } = await supabase.from("evolution").insert(payload);
+      if (error) throw error;
+    },
+    onSuccess: () => { toast.success("Registro salvo"); setOpen(false); onCreated(); },
+    onError: (e: any) => toast.error(e.message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild><Button><Plus className="h-4 w-4 mr-2" />Novo registro</Button></DialogTrigger>
+      <DialogContent className="max-h-[90vh] overflow-y-auto">
+        <DialogHeader><DialogTitle>Registrar evolução</DialogTitle></DialogHeader>
+        <form onSubmit={(e) => { e.preventDefault(); mut.mutate(); }} className="space-y-3">
+          <div className="space-y-2"><Label>Data</Label><Input type="date" value={form.recorded_at} onChange={(e) => setForm({ ...form, recorded_at: e.target.value })} required /></div>
+          <div className="grid grid-cols-2 gap-2">
+            {[
+              ["weight_kg", "Peso (kg)"], ["body_fat_percent", "% Gordura"],
+              ["chest_cm", "Peito (cm)"], ["waist_cm", "Cintura (cm)"],
+              ["hip_cm", "Quadril (cm)"], ["arm_cm", "Braço (cm)"], ["thigh_cm", "Coxa (cm)"],
+            ].map(([k, label]) => (
+              <div key={k} className="space-y-2">
+                <Label>{label}</Label>
+                <Input type="number" step="0.1" value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })} />
+              </div>
+            ))}
+          </div>
+          <div className="space-y-2"><Label>Observações</Label><Textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={2} /></div>
+          <DialogFooter><Button type="submit" disabled={mut.isPending}>{mut.isPending && <Loader2 className="h-4 w-4 animate-spin mr-2" />}Salvar</Button></DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,0 +1,24 @@
+
+CREATE OR REPLACE FUNCTION public.find_student_by_email(_email TEXT)
+RETURNS UUID
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  uid UUID;
+BEGIN
+  -- only treinadores can use this
+  IF NOT public.has_role(auth.uid(), 'treinador') THEN
+    RAISE EXCEPTION 'Apenas treinadores podem vincular alunos';
+  END IF;
+
+  SELECT p.id INTO uid
+  FROM public.profiles p
+  JOIN public.user_roles r ON r.user_id = p.id AND r.role = 'aluno'
+  WHERE lower(p.email) = lower(_email)
+  LIMIT 1;
+
+  RETURN uid;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.find_student_by_email(TEXT) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.find_student_by_email(TEXT) TO authenticated;
